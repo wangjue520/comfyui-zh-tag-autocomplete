@@ -645,10 +645,14 @@ function ownerNode(ta) {
     return null;
 }
 
+// 也可以由工作流指定：节点属性 zhKeepChinese = true（如 MOSS 这类直接看懂中文的模型，提示词框里不要换成英文）
 function keepsChinese(ta) {
     const n = ownerNode(ta);
-    return !!n && KEEP_ZH_NODES.has(n.comfyClass || n.type);
+    return !!n && (KEEP_ZH_NODES.has(n.comfyClass || n.type) || n.properties?.zhKeepChinese === true);
 }
+
+// 引号里的是要画进图里的字，翻译了就画错了：带引号的那段保留原样
+const QUOTE = /["“”「」『』]/;
 
 // 实时翻译：刚打下分隔符（逗号/顿号/换行）时，把前一段中文原地换成英文，之后可以随意手改
 async function autoConvert(ta) {
@@ -660,7 +664,7 @@ async function autoConvert(ta) {
     let start = pos - 1;
     while (start > 0 && !SEP.test(v[start - 1])) start--;
     const seg = v.slice(start, pos - 1);
-    if (!CJK.test(seg) || /<[^>]*>/.test(seg)) return;
+    if (!CJK.test(seg) || /<[^>]*>/.test(seg) || QUOTE.test(seg)) return;
     if (isDismissed(ta, start, seg)) return; // 按 Esc 拒绝过候选的这段保留中文
     const lead = seg.match(/^\s*/)[0];
     const out = (await translateString(seg)).trim();
