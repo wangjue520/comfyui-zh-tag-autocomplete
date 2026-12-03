@@ -89,3 +89,20 @@
     font-size: 13px;
     pointer-events: none;
 }
+
+#zhtac-toast {
+    position: fixed;
+    right: 16px;
+    bottom: 64px;
+    z-index: 100001;
+    display: none;
+    max-width: min(420px, calc(100vw - 32px));
+    padding: 9px 14px;
+    border: 1px solid var(--border-color, #4e4e4e);
+    border-radius: 8px;
+    background: var(--comfy-menu-bg, #353535);
+    color: var(--input-text, #ddd);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+    font-size: 13px;
+    pointer-events: none;
+}
