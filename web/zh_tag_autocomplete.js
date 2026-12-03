@@ -24,6 +24,8 @@ const SETTINGS = [
     { id: "ZhTag.IncludeArtists", name: "候选中包含画师标签", type: "boolean", defaultValue: true, section: "补全" },
     { id: "ZhTag.AutoTranslateV2", name: "实时翻译：打下逗号/换行时，把前一段中文原地换成英文（之后可手动修改）", type: "boolean", defaultValue: true, section: "补全" },
     { id: "ZhTag.Hotkey", name: "一键把中文翻译为标签的快捷键", type: "text", defaultValue: "Alt+T", section: "补全" },
+    { id: "ZhTag.ToggleHotkey", name: "开关本插件的快捷键（留空则不用）", type: "text", defaultValue: "Alt+Q", section: "补全" },
+    { id: "ZhTag.UndoHotkey", name: "撤回上一次翻译 / 插入的快捷键（留空则不用）", type: "text", defaultValue: "Alt+W", section: "补全" },
     { id: "ZhTag.Engine", name: "字典里没有的中文用哪个翻译（DeepSeek 失败时自动改用谷歌）", type: "combo", options: ["谷歌", "DeepSeek", "关闭"], defaultValue: "谷歌", section: "翻译", backend: "engine" },
     { id: "ZhTag.Proxy", name: "谷歌翻译使用的代理（如 http://127.0.0.1:7890，留空则用系统环境变量）", type: "text", defaultValue: "", section: "翻译", backend: "proxy" },
     { id: "ZhTag.DeepSeekKey", name: "DeepSeek API Key（留空则读环境变量 DEEPSEEK_API_KEY）", type: "text", defaultValue: "", section: "翻译", backend: "deepseek_key" },
@@ -38,6 +40,38 @@ function opt(id) {
         v = app.extensionManager?.setting?.get ? app.extensionManager.setting.get(id) : app.ui.settings.getSettingValue(id);
     } catch { /* 设置尚未加载 */ }
     return v === undefined || v === null ? DEFAULTS[id] : v;
+}
+
+// 快捷键切换总开关，并存进设置
+async function toggleEnabled() {
+    const on = !opt("ZhTag.Enabled");
+    clearTimeout(searchTimer);
+    hidePopup();
+    try {
+        if (app.extensionManager?.setting?.set) await app.extensionManager.setting.set("ZhTag.Enabled", on);
+        else await app.ui.settings.setSettingValueAsync("ZhTag.Enabled", on);
+    } catch (err) {
+        console.error("[zh-tag-autocomplete] failed to save setting", err);
+        return showToast("中文标签补全：开关保存失败，请到设置里切换");
+    }
+    if (on) loadData();
+    const key = String(opt("ZhTag.ToggleHotkey"));
+    showToast(on ? "中文标签补全：已开启" : `中文标签补全：已关闭（按 ${key} 再打开）`);
+}
+
+let toastEl = null;
+let toastTimer = null;
+function showToast(text) {
+    if (!toastEl) {
+        toastEl = document.createElement("div");
+        toastEl.id = "zhtac-toast";
+        toastEl.setAttribute("role", "status");
+        document.body.appendChild(toastEl);
+    }
+    toastEl.textContent = text;
+    toastEl.style.display = "block";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.style.display = "none"; }, 2500);
 }
 
 // 翻译相关设置同步到后端（config.json），节点执行时也用这份
@@ -333,6 +367,7 @@ let popup = null;
 // dismissed：按 Esc 拒绝的那一段 {ta, start, text}，这段不再弹候选、打逗号时也不实时翻译
 const state = { textarea: null, results: [], index: 0, tokenStart: 0, tokenEnd: 0, dismissed: null };
 let suppressInput = false;
+const lastSeen = new WeakMap(); // 文本框 → 上次处理过的内容和光标位置
 let searchTimer = null;
 
 function ensurePopup() {
@@ -428,13 +463,133 @@ function positionPopup() {
 
 // ---------- 插入 ----------
 
-function setValue(textarea, value, caret) {
+// 把 [start, end) 换成 insert。优先用 execCommand：浏览器会记入撤销栈，Ctrl+Z 能恢复；
+// 文本框没有焦点时（译文晚到、右键菜单）不抢焦点，直接改 value
+function replaceRange(textarea, start, end, insert, caret) {
+    const v = textarea.value;
+    const next = v.slice(0, start) + insert + v.slice(end);
+    const scroll = textarea.scrollTop;
     suppressInput = true;
-    textarea.value = value;
-    textarea.selectionStart = textarea.selectionEnd = caret;
-    textarea.dispatchEvent(new Event("input", { bubbles: true })); // 通知 ComfyUI 更新部件值
-    textarea.dispatchEvent(new Event("change", { bubbles: true }));
-    suppressInput = false;
+    try {
+        let done = false;
+        if (document.activeElement === textarea && document.execCommand) {
+            textarea.setSelectionRange(start, end);
+            done = insert ? document.execCommand("insertText", false, insert) : document.execCommand("delete");
+            done = done && textarea.value === next;
+        }
+        if (!done) textarea.value = next;
+        textarea.dispatchEvent(new Event("input", { bubbles: true })); // 通知界面更新
+        textarea.selectionStart = textarea.selectionEnd = caret;
+        textarea.scrollTop = scroll;
+        textarea.dispatchEvent(new Event("change", { bubbles: true }));
+    } finally {
+        suppressInput = false;
+    }
+    lastSeen.set(textarea, textarea.value + "|" + textarea.selectionStart); // 自己改的不再触发搜索 / 翻译
+}
+
+// ---------- 撤回 ----------
+
+const HISTORY_LIMIT = 50;
+const undoHistory = new WeakMap(); // 文本框 → [{start, before, after, translated}]
+const kept = new WeakMap(); // 文本框 → 撤回过翻译、要保留中文的片段
+
+function record(textarea, start, before, after, translated) {
+    if (!before || !after || before === after) return;
+    if (!undoHistory.has(textarea)) undoHistory.set(textarea, []);
+    const list = undoHistory.get(textarea);
+    list.push({ start, before, after, translated, batch: currentBatch });
+    if (list.length > HISTORY_LIMIT) list.shift();
+}
+
+function segmentsOf(text) {
+    return text.split(/[,，、\n]/).map((t) => t.trim()).filter((t) => CJK.test(t));
+}
+
+// 撤回了翻译的片段，打逗号时不再自动翻译（按一键翻译会解除）
+function keepSegments(textarea, text) {
+    const set = kept.get(textarea) || new Set();
+    segmentsOf(text).forEach((t) => set.add(t));
+    kept.set(textarea, set);
+}
+
+// 片段已经从文本框里消失，就不再记着它
+function pruneKept(textarea) {
+    const set = kept.get(textarea);
+    if (!set) return;
+    const now = new Set(segmentsOf(textarea.value));
+    for (const t of set) if (!now.has(t)) set.delete(t);
+}
+
+// 在文本里找到当初换进去的那段：前后都要是片段边界（不会误伤 "long hair" 里的 "hair"），有多处时取离原位置最近的
+function locate(text, after, start) {
+    let best = -1;
+    for (let i = text.indexOf(after); i !== -1; i = text.indexOf(after, i + 1)) {
+        const left = text.slice(0, i).replace(/[^\S\n]+$/, "");
+        const right = text.slice(i + after.length).replace(/^[^\S\n]+/, "");
+        const okLeft = !left || /[,，、\n(\[{<>]$/.test(left) || /^[,，、\n]/.test(after);
+        const okRight = !right || /^[,，、\n)\]}:<>]/.test(right) || /[,，、\n\s]$/.test(after);
+        if (okLeft && okRight && (best === -1 || Math.abs(i - start) < Math.abs(best - start))) best = i;
+    }
+    return best;
+}
+
+// 撤回这个文本框的最后一次翻译 / 插入；那段之后又被手改过、找不到了，就继续往前找
+function undoLast(textarea) {
+    const list = undoHistory.get(textarea) || [];
+    while (list.length) {
+        const r = list.pop();
+        const v = textarea.value;
+        let { before, after } = r;
+        let at = locate(v, after, r.start);
+        if (at === -1) {
+            // 只是末尾的逗号、空格被改过
+            const tail = /[,，、\s]+$/;
+            before = before.replace(tail, "");
+            after = after.replace(tail, "");
+            if (before && after) at = locate(v, after, r.start);
+        }
+        if (at === -1) continue;
+        if (r.translated) keepSegments(textarea, r.before);
+        const end = at + after.length;
+        const caret = textarea.selectionStart;
+        const delta = before.length - after.length;
+        replaceRange(textarea, at, end, before, caret >= end ? caret + delta : Math.min(caret, at + before.length));
+        return r;
+    }
+    return null;
+}
+
+function undoInBox(textarea) {
+    clearTimeout(searchTimer);
+    hidePopup();
+    if (!undoLast(textarea)) showToast("没有可以撤回的翻译");
+}
+
+// 用户按了 Ctrl+Z / Ctrl+Y：如果恢复出来的是被翻译过的中文，就让它留着，别马上又翻译回去
+function onNativeUndo(textarea) {
+    const { selectionStart: s, selectionEnd: e, value } = textarea;
+    // 浏览器会选中恢复出来的那段，接着打字就把它盖掉了，所以把光标放到末尾
+    if (s !== e && (undoHistory.get(textarea) || []).some((r) => r.before === value.slice(s, e))) textarea.setSelectionRange(e, e);
+    const now = new Set(segmentsOf(textarea.value));
+    for (const r of undoHistory.get(textarea) || []) {
+        if (r.translated) for (const t of segmentsOf(r.before)) if (now.has(t)) keepSegments(textarea, t);
+    }
+}
+
+// 整框翻译：只替换真正变了的那几段，光标和其余内容不动
+function applyTranslation(textarea, next) {
+    const v = textarea.value;
+    let start = 0;
+    while (start < v.length && start < next.length && v[start] === next[start]) start++;
+    while (start > 0 && !SEP.test(v[start - 1])) start--;
+    let tail = 0;
+    while (tail < v.length - start && tail < next.length - start && v[v.length - 1 - tail] === next[next.length - 1 - tail]) tail++;
+    while (tail > 0 && !SEP.test(v[v.length - tail])) tail--;
+    const end = v.length - tail;
+    const insert = next.slice(start, next.length - tail);
+    record(textarea, start, v.slice(start, end), insert, true);
+    replaceRange(textarea, start, end, insert, start + insert.length);
 }
 
 function choose(i) {
@@ -455,9 +610,10 @@ function choose(i) {
     if (englishAfter && /[A-Za-z0-9_]$/.test(insert) && /^[A-Za-z0-9_]/.test(after)) insert += " ";
     if (!suffix && !englishAfter && opt("ZhTag.AppendComma") && !/^\s*[,，)\]}:]/.test(after)) insert += ", ";
     const before = text.slice(0, state.tokenStart);
-    setValue(ta, before + insert + after, before.length + insert.length);
     hidePopup();
     ta.focus();
+    record(ta, state.tokenStart, token + rest, insert, false);
+    replaceRange(ta, state.tokenStart, text.length - after.length, insert, before.length + insert.length);
 }
 
 // ---------- 一键翻译 ----------
@@ -533,22 +689,75 @@ async function translateString(text) {
 async function translateTextarea(textarea) {
     const v = textarea.value;
     const t = await translateString(v);
-    if (textarea.value !== v) return; // 等翻译期间用户又改了内容，放弃本次
-    if (t !== v) setValue(textarea, t, t.length);
+    if (textarea.value !== v || !opt("ZhTag.Enabled")) return; // 等翻译期间用户又改了内容或关了插件，放弃本次
+    kept.delete(textarea);
+    if (t !== v) applyTranslation(textarea, t);
+}
+
+// 部件对应的文本框：经典界面直接挂在部件上；Vue 界面按节点编号和内容找。没显示出来时为 null
+function textareaOf(node, w) {
+    const el = w.inputEl || w.element;
+    if (el && el.tagName === "TEXTAREA" && el.isConnected) return el;
+    for (const ta of document.querySelectorAll(`[data-node-id="${node.id}"] textarea`)) {
+        if (ta.value === w.value) return ta;
+    }
+    return null;
+}
+
+const widgetHistory = new WeakMap(); // 没有显示文本框的部件 → [{before, after, batch}]
+let currentBatch = 0; // 右键菜单一次翻译多个框，撤回时也一起撤回
+let batchSeq = 0;
+
+function setWidgetValue(w, value) {
+    w.value = value;
+    const el = w.inputEl || w.element;
+    if (el && "value" in el) el.value = value;
+    w.callback?.(value);
 }
 
 // 节点右键菜单：翻译该节点所有文本部件
 async function translateNode(node) {
+    const batch = ++batchSeq;
     for (const w of node.widgets || []) {
         if (typeof w.value !== "string" || !CJK.test(w.value)) continue;
         const v = w.value;
         const t = await translateString(v);
         if (t === v || w.value !== v) continue;
-        w.value = t;
-        const el = w.inputEl || w.element;
-        if (el && "value" in el) el.value = t;
-        w.callback?.(t);
+        const ta = textareaOf(node, w);
+        currentBatch = batch;
+        if (ta && ta.value === v) {
+            kept.delete(ta);
+            applyTranslation(ta, t);
+        } else {
+            if (!widgetHistory.has(w)) widgetHistory.set(w, []);
+            widgetHistory.get(w).push({ before: v, after: t, batch });
+            setWidgetValue(w, t);
+        }
+        currentBatch = 0;
     }
+    node.setDirtyCanvas?.(true, true);
+}
+
+// 节点右键菜单：撤回最近一次「中文 → 英文标签」；没有的话撤回各文本框的最后一次翻译 / 插入
+function undoNode(node) {
+    const items = (node.widgets || []).filter((w) => typeof w.value === "string")
+        .map((w) => ({ w, ta: textareaOf(node, w) }));
+    const lists = items.map(({ w, ta }) => ({ w, ta, boxes: (ta && undoHistory.get(ta)) || [], own: widgetHistory.get(w) || [] }));
+    const batch = Math.max(0, ...lists.flatMap(({ boxes, own }) => [...boxes, ...own].map((r) => r.batch || 0)));
+    let done = false;
+    for (const { w, ta, boxes, own } of lists) {
+        if (own.length && (own.at(-1).batch === batch)) {
+            const r = own.pop();
+            if (w.value === r.after) {
+                setWidgetValue(w, r.before);
+                done = true;
+            }
+        } else if (ta && boxes.length && (!batch || boxes.at(-1).batch === batch)) {
+            done = !!undoLast(ta) || done;
+        }
+    }
+    if (!done) for (const { ta } of lists) done = (ta && !!undoLast(ta)) || done;
+    if (!done) showToast("没有可以撤回的翻译");
     node.setDirtyCanvas?.(true, true);
 }
 
@@ -607,10 +816,11 @@ function addTranslation(textarea, query, limit, source = query) {
     });
 }
 
-function hotkeyMatches(ev) {
-    const parts = String(opt("ZhTag.Hotkey")).toLowerCase().split("+").map((s) => s.trim());
+function hotkeyMatches(ev, id) {
+    const parts = String(opt(id)).toLowerCase().split("+").map((s) => s.trim());
     const key = parts.pop();
-    return !!key && ev.key.toLowerCase() === key
+    // Mac 上按 Option+字母，ev.key 会变成特殊字符，所以也看物理键位
+    return !!key && !!ev.key && (ev.key.toLowerCase() === key || ev.code === `Key${key.toUpperCase()}`)
         && ev.altKey === parts.includes("alt") && ev.ctrlKey === parts.includes("ctrl")
         && ev.shiftKey === parts.includes("shift");
 }
@@ -618,8 +828,6 @@ function hotkeyMatches(ev) {
 // 输入法兼容：不同输入法/浏览器触发 input、compositionend 的顺序和次数不一致，
 // 因此不维护“正在拼写”的状态，而是在多个时机检查文本是否变化，变了就重新搜索；
 // 只在事件本身标明处于拼写中（isComposing / keyCode 229）时跳过。
-const lastSeen = new WeakMap();
-
 function isImeEvent(ev) {
     return ev.isComposing || ev.keyCode === 229;
 }
@@ -629,6 +837,7 @@ function checkChanged(ta) {
     const sig = ta.value + "|" + ta.selectionStart;
     if (lastSeen.get(ta) === sig) return;
     lastSeen.set(ta, sig);
+    pruneKept(ta);
     scheduleSearch(ta);
     autoConvert(ta);
 }
@@ -666,8 +875,11 @@ async function autoConvert(ta) {
     const seg = v.slice(start, pos - 1);
     if (!CJK.test(seg) || /<[^>]*>/.test(seg) || QUOTE.test(seg)) return;
     if (isDismissed(ta, start, seg)) return; // 按 Esc 拒绝过候选的这段保留中文
+    if (kept.get(ta)?.has(seg.trim())) return; // 撤回过翻译的这段保留中文
     const lead = seg.match(/^\s*/)[0];
     const out = (await translateString(seg)).trim();
+    await compositionDone(ta); // 正在拼下一个词时先不动文本框，免得打断输入法
+    if (!opt("ZhTag.Enabled") || !opt("ZhTag.AutoTranslateV2")) return; // 等翻译期间关掉了
     // 等翻译期间这一段被改过就放弃；之后打的字不影响
     const cur = ta.value;
     if (cur.slice(start, start + seg.length) !== seg || !out || out === seg.trim()) return; // 翻译失败则保留中文
@@ -679,15 +891,22 @@ async function autoConvert(ta) {
         tail += 1;
     } else sep = "";
     const insert = lead + out + sep;
-    const next = cur.slice(0, start) + insert + cur.slice(tail);
     const caret = ta.selectionStart;
     const delta = insert.length - (tail - start);
-    setValue(ta, next, caret >= tail ? caret + delta : caret);
-    lastSeen.set(ta, ta.value + "|" + ta.selectionStart);
+    record(ta, start, cur.slice(start, tail), insert, true);
+    replaceRange(ta, start, tail, insert, caret >= tail ? caret + delta : caret);
+}
+
+// 正在用输入法拼写的文本框。有的输入法不发 compositionend，所以失焦、普通按键也算拼完，并且最多等 10 秒
+let composing = null;
+
+async function compositionDone(ta) {
+    for (let i = 0; composing === ta && i < 200; i++) await new Promise((r) => setTimeout(r, 50));
 }
 
 function onInput(ev) {
     if (isImeEvent(ev)) return; // 拼写中（文本框里是拼音），等上屏后再搜
+    if (isPromptBox(ev.target) && /^history/.test(ev.inputType || "")) onNativeUndo(ev.target);
     checkChanged(ev.target);
 }
 
@@ -705,8 +924,23 @@ function popupOpen(ta) {
 
 function onKeyDown(ev) {
     const ta = ev.target;
-    if (!isPromptBox(ta) || !opt("ZhTag.Enabled") || isImeEvent(ev)) return; // 拼写中的按键交给输入法
-    if (hotkeyMatches(ev)) {
+    if (isImeEvent(ev)) return; // 拼写中的按键交给输入法
+    composing = null;
+    if (hotkeyMatches(ev, "ZhTag.ToggleHotkey")) { // 焦点不在提示词框里也能用
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) toggleEnabled();
+        return;
+    }
+    if (!isPromptBox(ta)) return;
+    if (hotkeyMatches(ev, "ZhTag.UndoHotkey")) { // 关掉插件后仍能撤回之前的翻译
+        ev.preventDefault();
+        ev.stopPropagation();
+        undoInBox(ta);
+        return;
+    }
+    if (!opt("ZhTag.Enabled")) return;
+    if (hotkeyMatches(ev, "ZhTag.Hotkey")) {
         ev.preventDefault();
         ev.stopPropagation();
         hidePopup();
@@ -745,13 +979,19 @@ function install() {
     document.addEventListener("input", onInput, true);
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("keyup", onKeyUp, true);
-    document.addEventListener("compositionstart", (ev) => { if (isPromptBox(ev.target)) hidePopup(); }, true);
+    document.addEventListener("compositionstart", (ev) => {
+        if (!isPromptBox(ev.target)) return;
+        composing = ev.target;
+        hidePopup();
+    }, true);
     document.addEventListener("compositionend", (ev) => {
         const ta = ev.target;
+        composing = null;
         // Chrome 在 compositionend 时文本已上屏；Firefox 随后还会再发一次 input，checkChanged 会自动去重
         setTimeout(() => checkChanged(ta), 0);
     }, true);
     document.addEventListener("focusout", (ev) => {
+        composing = null;
         if (isPromptBox(ev.target)) setTimeout(() => { if (document.activeElement !== state.textarea) hidePopup(); }, 150);
     }, true);
     document.addEventListener("focusin", (ev) => {
@@ -784,7 +1024,10 @@ app.registerExtension({
     // 节点右键菜单
     getNodeMenuItems(node) {
         if (!(node.widgets || []).some((w) => typeof w.value === "string")) return [];
-        return [{ content: "中文 → 英文标签", callback: () => translateNode(node) }];
+        return [
+            { content: "中文 → 英文标签", callback: () => translateNode(node) },
+            { content: "撤回中文翻译", callback: () => undoNode(node) },
+        ];
     },
 });
 

@@ -44,7 +44,7 @@ const context = vm.createContext({
 const source = fs.readFileSync(path.join(root, "web", "zh_tag_autocomplete.js"), "utf8")
     .replace('import { app } from "../../scripts/app.js";', "")
     .replaceAll("import.meta.url", '"http://localhost/"')
-    .replace("window.zhTagAutocomplete = {", "window.zhTagAutocomplete = { choose, state, translationQuery,");
+    .replace("window.zhTagAutocomplete = {", "window.zhTagAutocomplete = { choose, state, translationQuery, record, locate, undoLast, kept,");
 vm.runInContext(source, context, { filename: "zh_tag_autocomplete.js" });
 
 async function run() {
@@ -94,7 +94,26 @@ async function run() {
     assert.equal(chooseAt("黑丝1girl", 7), "black thighhighs 1girl", "候选插入不能吞掉尾部英文");
     assert.equal(chooseAt("黑丝1girl", 2), "black thighhighs 1girl", "光标在英文前时也不能吞掉英文");
 
-    console.log("Frontend tests: 7 passed");
+    // 撤回：只认完整的片段，多处时取离原位置最近的
+    assert.equal(api.locate("long hair, hair, ", "hair, ", 11), 11, "不能误伤 long hair 里的 hair");
+    assert.equal(api.locate("a, smile, b, smile, ", "smile, ", 13), 13, "有多处时取最近的");
+    assert.equal(api.locate("long hair", "hair", 5), -1, "不是完整片段就不算");
+    function undoBox(value) {
+        return { value, selectionStart: value.length, selectionEnd: value.length, scrollTop: 0, dispatchEvent: () => {}, closest: () => null, tagName: "TEXTAREA" };
+    }
+    const box = undoBox("1girl, black thighhighs, smile");
+    api.record(box, 7, "黑丝，", "black thighhighs, ", true);
+    api.record(box, 25, "微笑", "grin", true); // 这段之后被手改成了别的，撤回时应跳过
+    assert.ok(api.undoLast(box), "应能撤回更早的一次");
+    assert.equal(box.value, "1girl, 黑丝，smile", "撤回后恢复中文，之后打的字保留");
+    assert.equal(api.undoLast(box), null, "撤完了就没有了");
+    const box2 = undoBox("(twintails:1.2), x");
+    api.record(box2, 1, "双马尾", "twintails", true);
+    api.undoLast(box2);
+    assert.equal(box2.value, "(双马尾:1.2), x", "权重括号里的也能撤回");
+    assert.ok(api.kept.get(box).has("黑丝"), "撤回过的片段不再自动翻译");
+
+    console.log("Frontend tests passed");
 }
 
 run().catch((error) => {
