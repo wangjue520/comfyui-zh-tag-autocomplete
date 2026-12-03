@@ -24,7 +24,8 @@ const SETTINGS = [
     { id: "ZhTag.IncludeArtists", name: "候选中包含画师标签", type: "boolean", defaultValue: true, section: "补全" },
     { id: "ZhTag.AutoTranslateV2", name: "实时翻译：打下逗号/换行时，把前一段中文原地换成英文（之后可手动修改）", type: "boolean", defaultValue: true, section: "补全" },
     { id: "ZhTag.Hotkey", name: "一键把中文翻译为标签的快捷键", type: "text", defaultValue: "Alt+T", section: "补全" },
-    { id: "ZhTag.ToggleHotkey", name: "开关本插件的快捷键（留空则不用）", type: "text", defaultValue: "Alt+Q", section: "补全" },
+    { id: "ZhTag.ToggleHotkey", name: "开关自动翻译的快捷键（留空则不用）", type: "text", defaultValue: "Alt+Q", section: "补全" },
+    { id: "ZhTag.ToggleScope", name: "开关快捷键管哪些", type: "combo", options: ["只管实时翻译", "整个插件"], defaultValue: "只管实时翻译", section: "补全" },
     { id: "ZhTag.UndoHotkey", name: "撤回上一次翻译 / 插入的快捷键（留空则不用）", type: "text", defaultValue: "Alt+W", section: "补全" },
     { id: "ZhTag.Engine", name: "字典里没有的中文用哪个翻译（DeepSeek 失败时自动改用谷歌）", type: "combo", options: ["谷歌", "DeepSeek", "关闭"], defaultValue: "谷歌", section: "翻译", backend: "engine" },
     { id: "ZhTag.Proxy", name: "谷歌翻译使用的代理（如 http://127.0.0.1:7890，留空则用系统环境变量）", type: "text", defaultValue: "", section: "翻译", backend: "proxy" },
@@ -42,21 +43,30 @@ function opt(id) {
     return v === undefined || v === null ? DEFAULTS[id] : v;
 }
 
-// 快捷键切换总开关，并存进设置
-async function toggleEnabled() {
-    const on = !opt("ZhTag.Enabled");
-    clearTimeout(searchTimer);
-    hidePopup();
+async function saveSetting(id, value) {
+    if (app.extensionManager?.setting?.set) await app.extensionManager.setting.set(id, value);
+    else await app.ui.settings.setSettingValueAsync(id, value);
+}
+
+// 开关快捷键：默认只开关实时翻译（候选和一键翻译照常），可在设置里改成开关整个插件。状态存进设置
+async function toggleByHotkey() {
+    const whole = opt("ZhTag.ToggleScope") === "整个插件";
+    // 整个插件已经关着时，按一下就都打开
+    const on = whole ? !opt("ZhTag.Enabled") : !(opt("ZhTag.Enabled") && opt("ZhTag.AutoTranslateV2"));
+    if (whole) {
+        clearTimeout(searchTimer);
+        hidePopup();
+    }
     try {
-        if (app.extensionManager?.setting?.set) await app.extensionManager.setting.set("ZhTag.Enabled", on);
-        else await app.ui.settings.setSettingValueAsync("ZhTag.Enabled", on);
+        if (!whole) await saveSetting("ZhTag.AutoTranslateV2", on);
+        if (whole || (on && !opt("ZhTag.Enabled"))) await saveSetting("ZhTag.Enabled", on);
     } catch (err) {
         console.error("[zh-tag-autocomplete] failed to save setting", err);
         return showToast("中文标签补全：开关保存失败，请到设置里切换");
     }
     if (on) loadData();
-    const key = String(opt("ZhTag.ToggleHotkey"));
-    showToast(on ? "中文标签补全：已开启" : `中文标签补全：已关闭（按 ${key} 再打开）`);
+    const name = whole ? "中文标签补全" : "自动翻译";
+    showToast(on ? `${name}：已开启` : `${name}：已关闭（按 ${opt("ZhTag.ToggleHotkey")} 再打开）`);
 }
 
 let toastEl = null;
@@ -929,7 +939,7 @@ function onKeyDown(ev) {
     if (hotkeyMatches(ev, "ZhTag.ToggleHotkey")) { // 焦点不在提示词框里也能用
         ev.preventDefault();
         ev.stopPropagation();
-        if (!ev.repeat) toggleEnabled();
+        if (!ev.repeat) toggleByHotkey();
         return;
     }
     if (!isPromptBox(ta)) return;
