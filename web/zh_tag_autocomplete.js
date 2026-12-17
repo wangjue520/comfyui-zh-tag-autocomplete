@@ -29,7 +29,7 @@ const SETTINGS = [
     { id: "ZhTag.UndoHotkey", name: "撤回上一次翻译 / 插入的快捷键（留空则不用）", type: "text", defaultValue: "Alt+W", section: "补全" },
     { id: "ZhTag.Engine", name: "字典里没有的中文用哪个翻译（DeepSeek 失败时自动改用谷歌）", type: "combo", options: ["谷歌", "DeepSeek", "关闭"], defaultValue: "谷歌", section: "翻译", backend: "engine" },
     { id: "ZhTag.Proxy", name: "谷歌翻译使用的代理（如 http://127.0.0.1:7890，留空则用系统环境变量）", type: "text", defaultValue: "", section: "翻译", backend: "proxy" },
-    { id: "ZhTag.DeepSeekKey", name: "DeepSeek API Key（留空则读环境变量 DEEPSEEK_API_KEY）", type: "text", defaultValue: "", section: "翻译", backend: "deepseek_key" },
+    { id: "ZhTag.DeepSeekKey", name: "DeepSeek API Key", type: "text", defaultValue: "", section: "翻译", backend: "deepseek_key" },
     { id: "ZhTag.DeepSeekBase", name: "DeepSeek 接口地址（也可填其他 OpenAI 兼容接口）", type: "text", defaultValue: "https://api.deepseek.com", section: "翻译", backend: "deepseek_base" },
     { id: "ZhTag.DeepSeekModel", name: "DeepSeek 模型名", type: "text", defaultValue: "deepseek-flash", section: "翻译", backend: "deepseek_model" },
 ];

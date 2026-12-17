@@ -184,7 +184,7 @@ def google_translate(text):
 
 
 def deepseek_translate(text):
-    key = (cfg("deepseek_key") or "").strip() or os.environ.get("DEEPSEEK_API_KEY", "")
+    key = (cfg("deepseek_key") or "").strip()
     if not key:
         raise RuntimeError("未设置 DeepSeek API Key")
     base = (cfg("deepseek_base") or "https://api.deepseek.com").strip().rstrip("/")

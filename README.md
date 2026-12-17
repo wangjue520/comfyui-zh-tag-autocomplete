@@ -124,7 +124,7 @@ git clone https://github.com/wangjue520/comfyui-zh-tag-autocomplete
 | 撤回快捷键 | Alt+W | 留空则不用 |
 | 翻译引擎 | 谷歌 | 谷歌：免费免 key 的网页接口（非官方，可能被限流）；DeepSeek：国内直连，懂提示词，倾向于直接给出标签写法，按量计费但单次花费极低；关闭：只用字典。DeepSeek 失败时自动改用谷歌 |
 | 谷歌翻译使用的代理 | 空 | 国内网络需填代理，如 `http://127.0.0.1:7890` |
-| DeepSeek API Key | 空 | 留空则读环境变量 `DEEPSEEK_API_KEY` |
+| DeepSeek API Key | 空 | 在这里填 Key（插件不读环境变量） |
 | DeepSeek 接口地址 / 模型名 | `https://api.deepseek.com` / `deepseek-flash` | 也可填其他 OpenAI 兼容接口 |
 
 翻译相关设置会同步保存到插件目录的 `config.json`，节点运行时也使用这份设置。
