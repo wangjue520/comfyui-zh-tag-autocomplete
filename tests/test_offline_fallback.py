@@ -97,5 +97,79 @@ class OfflineFallbackTests(unittest.TestCase):
         self.assertGreater(zh_tags.online_status()["retry_after"], 0)
 
 
+class FailureReasonTests(unittest.TestCase):
+    """在线翻译没成时要说清原因：以前一律显示「无网络连接」，没填翻译 API 的人看不懂"""
+
+    def setUp(self):
+        zh_tags._translate_cached.cache_clear()
+        zh_tags.reset_online_state()
+        zh_tags.clear_notice()
+        self.saved = dict(zh_tags._config)
+
+    def tearDown(self):
+        zh_tags._config.clear()
+        zh_tags._config.update(self.saved)
+        zh_tags._translate_cached.cache_clear()
+        zh_tags.reset_online_state()
+        zh_tags.clear_notice()
+
+    def _fail_google(self):
+        return mock.patch.object(zh_tags, "google_translate", side_effect=TimeoutError("timed out"))
+
+    def test_google_unreachable_without_key_asks_for_api(self):
+        zh_tags._config["deepseek_key"] = ""
+        with self._fail_google():
+            self.assertEqual(zh_tags.translate("未收录词", "谷歌"), "")
+        status = zh_tags.online_status()
+        self.assertTrue(status["offline"])
+        self.assertEqual(status["reason"], "need_api")
+
+    def test_google_unreachable_with_key_suggests_switching_engine(self):
+        zh_tags._config["deepseek_key"] = "sk-test"
+        with self._fail_google():
+            zh_tags.translate("未收录词", "谷歌")
+        self.assertEqual(zh_tags.online_status()["reason"], "google_failed")
+
+    def test_deepseek_without_key(self):
+        zh_tags._config["deepseek_key"] = ""
+        with self._fail_google():
+            zh_tags.translate("未收录词", "DeepSeek")
+        self.assertEqual(zh_tags.online_status()["reason"], "missing_key")
+
+    def test_deepseek_rejects_key(self):
+        import urllib.error
+        zh_tags._config["deepseek_key"] = "sk-wrong"
+        for code, reason in ((401, "auth_failed"), (402, "no_balance")):
+            zh_tags._translate_cached.cache_clear()
+            zh_tags.reset_online_state()
+            err = urllib.error.HTTPError("https://api.deepseek.com", code, "x", None, None)
+            with mock.patch.object(zh_tags.urllib.request, "urlopen", side_effect=err), self._fail_google():
+                zh_tags.translate("未收录词", "DeepSeek")
+            self.assertEqual(zh_tags.online_status()["reason"], reason)
+
+    def test_both_down_with_key_is_plain_unavailable(self):
+        zh_tags._config["deepseek_key"] = "sk-test"
+        with mock.patch.object(zh_tags, "deepseek_translate", side_effect=TimeoutError("x")), self._fail_google():
+            zh_tags.translate("未收录词", "DeepSeek")
+        self.assertEqual(zh_tags.online_status()["reason"], "unavailable")
+
+    def test_missing_key_with_working_google_translates_and_leaves_a_notice(self):
+        zh_tags._config["deepseek_key"] = ""
+        with mock.patch.object(zh_tags, "google_translate", return_value="a phrase"):
+            self.assertEqual(zh_tags.translate("未收录词", "DeepSeek"), "a phrase")
+        status = zh_tags.online_status()
+        self.assertFalse(status["offline"])          # 缺 Key 是配置问题，谷歌能用就不进本地模式
+        self.assertEqual((status["reason"], status["notice"]), ("", "missing_key"))
+
+    def test_reason_and_notice_clear_when_settings_change(self):
+        zh_tags._config["deepseek_key"] = ""
+        with self._fail_google():
+            zh_tags.translate("未收录词", "谷歌")
+        with mock.patch("builtins.open", mock.mock_open()):
+            zh_tags.save_config({"deepseek_key": "sk-new"})
+        status = zh_tags.online_status()
+        self.assertEqual((status["offline"], status["reason"], status["notice"]), (False, "", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

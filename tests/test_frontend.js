@@ -7,6 +7,7 @@ const root = path.resolve(__dirname, "..");
 let extension;
 const requests = [];
 let onlineAvailable = true;
+let nextResponse = null;
 const rows = JSON.parse(fs.readFileSync(path.join(root, "data", "tags.json"), "utf8"));
 const statusElements = [];
 
@@ -33,6 +34,7 @@ const context = vm.createContext({
         if (url.startsWith("/zh_tag_autocomplete/translate?q=")) {
             const query = decodeURIComponent(url.split("?q=")[1]);
             requests.push(query);
+            if (nextResponse) return { ok: true, json: async () => nextResponse };
             if (!onlineAvailable) return { ok: false };
             const text = query === "一个词典里没有的描述" ? "a translated phrase" : "";
             return { ok: true, json: async () => ({ text }) };
@@ -44,7 +46,7 @@ const context = vm.createContext({
 const source = fs.readFileSync(path.join(root, "web", "zh_tag_autocomplete.js"), "utf8")
     .replace('import { app } from "../../scripts/app.js";', "")
     .replaceAll("import.meta.url", '"http://localhost/"')
-    .replace("window.zhTagAutocomplete = {", "window.zhTagAutocomplete = { choose, state, translationQuery, record, locate, undoLast, kept,");
+    .replace("window.zhTagAutocomplete = {", "window.zhTagAutocomplete = { choose, state, translationQuery, record, locate, undoLast, kept, resetOnline: () => { noticeShown = ''; gtCache.clear(); setOffline(false); },");
 vm.runInContext(source, context, { filename: "zh_tag_autocomplete.js" });
 
 async function run() {
@@ -70,8 +72,36 @@ async function run() {
     out = await api.translateString("离线后继续使用本地词典");
     assert.equal(out, "离线后继续使用本地词典", "未收录中文在离线时应保留");
     assert.equal(requests.length, offlineRequestCount, "熔断期间不应继续发送在线请求");
-    assert.equal(statusElements[0].textContent, "无网络连接，已切换本地翻译，不影响出图");
-    assert.equal(statusElements[0].style.display, "block", "断网状态应显示在界面上");
+    assert.match(statusElements[0].textContent, /在线翻译暂时连不上/, "翻译接口本身请求失败时不能说成没填 API");
+    assert.equal(statusElements[0].style.display, "block", "在线翻译不可用时应显示在界面上");
+
+    // 后端说明了原因：按原因提示，而不是一律「无网络连接」
+    async function failWith(reason, query) {
+        api.resetOnline();
+        nextResponse = { text: "", offline: true, retry_after: 60, reason };
+        await api.translateString(query);
+        return statusElements[0].textContent;
+    }
+    let text = await failWith("need_api", "没填接口时的一段描述");
+    assert.match(text, /还没填写翻译 API/, "谷歌连不上且没填 Key：要提醒填写 API");
+    assert.match(text, /设置 → 中文标签 → 翻译/, "要说清去哪里填");
+    assert.doesNotMatch(text, /无网络连接/, "用户的网络是通的，不能说无网络");
+    text = await failWith("missing_key", "选了深度求索但没填密钥");
+    assert.match(text, /还没填写 DeepSeek API Key/);
+    text = await failWith("auth_failed", "密钥填错时的一段描述");
+    assert.match(text, /API Key 不对或已经失效/);
+    text = await failWith("google_failed", "填了密钥但引擎是谷歌");
+    assert.match(text, /把翻译引擎选成 DeepSeek/);
+
+    // 谷歌顶上了、但 DeepSeek 没填 Key：翻译照常返回，另外提醒一次
+    api.resetOnline();
+    nextResponse = { text: "a fallback phrase", offline: false, notice: "missing_key" };
+    out = await api.translateString("谷歌顶上的一段描述");
+    assert.equal(out, "a fallback phrase");
+    assert.match(statusElements[0].textContent, /这次用的是谷歌翻译/);
+    assert.equal(statusElements[0].style.display, "block");
+    nextResponse = null;
+    api.resetOnline();
 
     function chooseAt(value, tokenEnd) {
         const textarea = {

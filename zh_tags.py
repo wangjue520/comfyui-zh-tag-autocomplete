@@ -52,6 +52,7 @@ def save_config(new):
         if changed:
             _translate_cached.cache_clear()
             reset_online_state()
+            clear_notice()
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(_config, f, ensure_ascii=False, indent=2)
 
@@ -183,10 +184,43 @@ def google_translate(text):
     raise RuntimeError(f"google translate failed: {last}")
 
 
+class OnlineTranslateError(RuntimeError):
+    """在线翻译没成。reason 给前端决定显示哪句提示（见 web/zh_tag_autocomplete.js 的 OFFLINE_TEXT）：
+      need_api      引擎是谷歌、连不上，而且没填 DeepSeek Key —— 国内没梯子的默认情况，提醒去填 API
+      google_failed 引擎是谷歌、连不上，Key 倒是填了 —— 提醒把引擎换成 DeepSeek
+      missing_key   引擎是 DeepSeek 但没填 Key（谷歌也没顶上）
+      auth_failed   DeepSeek 说 Key 不对        no_balance  DeepSeek 说余额不足
+      unavailable   Key 填了，DeepSeek 和谷歌都连不上"""
+
+    def __init__(self, reason, cause):
+        super().__init__(f"{reason}: {cause}")
+        self.reason = reason
+
+
+class MissingKeyError(RuntimeError):
+    pass
+
+
+def has_deepseek_key():
+    return bool((cfg("deepseek_key") or "").strip())
+
+
+def _deepseek_problem(e):
+    """DeepSeek 这次没成是哪一类：配置问题（要用户动手）还是网络问题"""
+    if isinstance(e, MissingKeyError):
+        return "missing_key"
+    code = getattr(e, "code", None)       # urllib.error.HTTPError
+    if code in (401, 403):
+        return "auth_failed"
+    if code == 402:
+        return "no_balance"
+    return "deepseek_failed"
+
+
 def deepseek_translate(text):
     key = (cfg("deepseek_key") or "").strip()
     if not key:
-        raise RuntimeError("未设置 DeepSeek API Key")
+        raise MissingKeyError("未设置 DeepSeek API Key")
     base = (cfg("deepseek_base") or "https://api.deepseek.com").strip().rstrip("/")
     model = (cfg("deepseek_model") or "deepseek-flash").strip()
     req = urllib.request.Request(
@@ -209,15 +243,24 @@ def deepseek_translate(text):
 
 
 _offline_until = 0.0
+_offline_reason = ""    # 进入本地模式的原因（OnlineTranslateError.reason）
+_notice = ""            # 翻译成了但有事要告诉用户：DeepSeek 没配好、这次是谷歌顶上的
 _online_lock = threading.Lock()
 _online_attempt_lock = threading.Lock()
 
 
 def reset_online_state():
     """设置变化或网络恢复时立即允许重试在线翻译。"""
-    global _offline_until
+    global _offline_until, _offline_reason
     with _online_lock:
         _offline_until = 0.0
+        _offline_reason = ""
+
+
+def clear_notice():
+    global _notice
+    with _online_lock:
+        _notice = ""
 
 
 def _online_enabled():
@@ -229,16 +272,19 @@ def online_status():
     """供前端显示状态；离线期间所有翻译都直接走本地词典。"""
     with _online_lock:
         remaining = max(0.0, _offline_until - time.monotonic())
-    return {"offline": remaining > 0, "retry_after": int(remaining + 0.999)}
+        reason, notice = _offline_reason, _notice
+    return {"offline": remaining > 0, "retry_after": int(remaining + 0.999),
+            "reason": reason if remaining > 0 else "", "notice": notice}
 
 
 def _mark_online_failure(error):
     """在线翻译失败后进入短暂本地模式，避免每个片段都重复等待超时。"""
-    global _offline_until
+    global _offline_until, _offline_reason
     now = time.monotonic()
     with _online_lock:
         already_offline = now < _offline_until
         _offline_until = now + ONLINE_RETRY_SECONDS
+        _offline_reason = getattr(error, "reason", "") or "unavailable"
     if not already_offline:
         print(f"[zh-tag-autocomplete] 在线翻译不可用，暂时使用纯本地模式"
               f"（{ONLINE_RETRY_SECONDS} 秒后重试）: {error}")
@@ -247,16 +293,30 @@ def _mark_online_failure(error):
 @lru_cache(maxsize=4096)
 def _translate_cached(text, engine):
     """只缓存成功结果；异常由外层转成空译文，不污染缓存。"""
+    global _notice
     if engine == "关闭":
         return ""
-    out = None
+    out, problem = None, ""
     if engine == "DeepSeek":
         try:
             out = deepseek_translate(text)
         except Exception as e:  # noqa: BLE001
+            problem = _deepseek_problem(e)
             print(f"[zh-tag-autocomplete] DeepSeek 翻译失败，改用谷歌: {e}")
     if out is None:
-        out = google_translate(text)
+        try:
+            out = google_translate(text)
+        except Exception as e:  # noqa: BLE001
+            if problem in ("missing_key", "auth_failed", "no_balance"):
+                reason = problem                    # 要用户动手改的，比「连不上」更该先说
+            elif engine == "DeepSeek":
+                reason = "unavailable"
+            else:
+                reason = "google_failed" if has_deepseek_key() else "need_api"
+            raise OnlineTranslateError(reason, e) from e
+    with _online_lock:
+        # 谷歌顶上了，但 DeepSeek 没配好这件事要让用户知道；网络抖动（deepseek_failed）不提
+        _notice = problem if problem in ("missing_key", "auth_failed", "no_balance") else ""
     return re.sub(r"[.。]+$", "", out.strip()).lower()
 
 

@@ -95,6 +95,9 @@ function pushConfig() {
             .catch(() => {});
         gtCache.clear();
         gtDone.clear();
+        // 设置改了（填了 Key、换了引擎 / 代理）：马上再试在线翻译，别让旧的提示和 60 秒的等待挡着
+        noticeShown = "";
+        setOffline(false);
     }, 300);
 }
 
@@ -241,7 +244,60 @@ function bestTagFor(term) {
 const gtCache = new Map(); // 中文 → Promise<译文|null>
 const gtDone = new Map(); // 中文 → 译文（已完成的，供同步读取）
 let offlineUntil = 0;
+let offlineReason = "";
 let networkStatus = null;
+let noticeShown = "";
+let noticeTimer = null;
+
+const SETTINGS_PATH = "「设置 → 中文标签 → 翻译」";
+const LOCAL_TAIL = "现在先用本地词典，不影响出图。";
+// 后端说的原因（zh_tags.OnlineTranslateError.reason）→ 提示。以前不管什么原因都写「无网络连接」，
+// 其实最常见的是：默认的谷歌翻译在国内要梯子，而用户还没填翻译 API
+const OFFLINE_TEXT = {
+    need_api: `在线翻译用不了：默认的谷歌翻译在国内要开梯子，而你还没填写翻译 API。点这里打开设置，在${SETTINGS_PATH}把翻译引擎选成 DeepSeek 并填上 API Key（国内可直连），或者填谷歌翻译用的代理。${LOCAL_TAIL}`,
+    google_failed: `谷歌翻译连不上（国内要开梯子）。你已经填了 DeepSeek API Key：点这里打开设置，在${SETTINGS_PATH}把翻译引擎选成 DeepSeek 就行。${LOCAL_TAIL}`,
+    missing_key: `还没填写 DeepSeek API Key，在线翻译用不了。点这里打开设置，在${SETTINGS_PATH}填上 DeepSeek API Key。${LOCAL_TAIL}`,
+    auth_failed: `DeepSeek API Key 不对或已经失效。点这里打开设置，在${SETTINGS_PATH}检查 DeepSeek API Key 和接口地址。${LOCAL_TAIL}`,
+    no_balance: `DeepSeek 账户余额不足，在线翻译用不了。充值后会自动恢复。${LOCAL_TAIL}`,
+    unavailable: `在线翻译暂时连不上，稍后会自动重试。${LOCAL_TAIL}`,
+    offline: "无网络连接，已切换本地翻译，不影响出图",
+};
+const NOTICE_TEXT = {
+    missing_key: `翻译引擎选的是 DeepSeek，但还没填 API Key，这次用的是谷歌翻译。点这里打开设置，在${SETTINGS_PATH}填上 DeepSeek API Key。`,
+    auth_failed: `DeepSeek API Key 不对或已经失效，这次用的是谷歌翻译。点这里打开设置检查${SETTINGS_PATH}里的 DeepSeek API Key。`,
+    no_balance: "DeepSeek 账户余额不足，这次用的是谷歌翻译。",
+};
+
+function openSettings() {
+    try {
+        const cmd = app.extensionManager?.command;
+        if (cmd?.execute) { cmd.execute("Comfy.ShowSettingsDialog"); return; }
+        app.ui?.settings?.show?.();
+    } catch { /* 打不开就算了，提示里已经写了设置在哪 */ }
+}
+
+function statusEl() {
+    if (!networkStatus) {
+        networkStatus = document.createElement("div");
+        networkStatus.id = "zhtac-network-status";
+        networkStatus.setAttribute("role", "status");
+        networkStatus.title = "点击打开设置";
+        if (networkStatus.addEventListener) networkStatus.addEventListener("click", openSettings);
+        document.body.appendChild(networkStatus);
+    }
+    return networkStatus;
+}
+
+// 翻译成了，但 DeepSeek 没配好（这次是谷歌顶上的）：同一件事一次会话只说一遍，10 秒后自己收起
+function showNotice(kind) {
+    if (typeof document === "undefined" || !NOTICE_TEXT[kind] || noticeShown === kind || isOffline()) return;
+    noticeShown = kind;
+    const el = statusEl();
+    el.textContent = NOTICE_TEXT[kind];
+    el.style.display = "block";
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { noticeTimer = null; if (!isOffline()) el.style.display = "none"; }, 10000);
+}
 
 function browserOffline() {
     return typeof navigator !== "undefined" && navigator.onLine === false;
@@ -254,21 +310,19 @@ function isOffline() {
 function updateNetworkStatus() {
     if (typeof document === "undefined") return;
     if (!isOffline()) {
-        if (networkStatus) networkStatus.style.display = "none";
+        if (networkStatus && !noticeTimer) networkStatus.style.display = "none";
         return;
     }
-    if (!networkStatus) {
-        networkStatus = document.createElement("div");
-        networkStatus.id = "zhtac-network-status";
-        networkStatus.setAttribute("role", "status");
-        document.body.appendChild(networkStatus);
-    }
-    networkStatus.textContent = "无网络连接，已切换本地翻译，不影响出图";
-    networkStatus.style.display = "block";
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+    const el = statusEl();
+    el.textContent = browserOffline() ? OFFLINE_TEXT.offline : (OFFLINE_TEXT[offlineReason] || OFFLINE_TEXT.unavailable);
+    el.style.display = "block";
 }
 
-function setOffline(offline, retryAfter = 60) {
+function setOffline(offline, retryAfter = 60, reason = "") {
     offlineUntil = offline ? Date.now() + Math.max(1, retryAfter) * 1000 : 0;
+    offlineReason = offline ? reason : "";
     updateNetworkStatus();
 }
 
@@ -285,7 +339,8 @@ function machineTranslate(text) {
             return r.json();
         })
         .then((j) => {
-            setOffline(!!(j && j.offline), j && j.retry_after);
+            setOffline(!!(j && j.offline), j && j.retry_after, j && j.reason);
+            if (j && j.notice) showNotice(j.notice);
             const t = j && j.text ? j.text.trim().replace(/[.。]+$/, "").toLowerCase() : null;
             if (t) gtDone.set(text, t);
             else gtCache.delete(text); // 失败不缓存，恢复网络后再试

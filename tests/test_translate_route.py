@@ -60,6 +60,7 @@ class TranslateRouteTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(json.loads(response.text), {
             "text": "", "local": True, "offline": True, "retry_after": 60,
+            "reason": "unavailable", "notice": "",
         })
 
     def test_empty_query_stays_local(self):
